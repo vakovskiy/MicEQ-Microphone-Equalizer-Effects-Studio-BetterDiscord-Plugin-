@@ -2,8 +2,8 @@
  * @name MicEQ
  * @author vakovskiy
  * @authorId 0
- * @description Voice Studio: чистый голос, высота тона, тембр, локальные AI-модели через внешний RVC-движок и виртуальный кабель.
- * @version 2.2.0
+ * @description Локальное изменение голоса и экспериментальный RVC v2 внутри Discord. Без сервера и VCClient.
+ * @version 3.0.0
  */
 
 const NAME = "MicEQ";
@@ -14,7 +14,7 @@ const zeros = () => Array(10).fill(0);
 const DEFAULTS = {
     enabled: true,
     pitch: 0, warmth: 0, presence: 0, eqEnabled: false, mode: "clean",
-    aiInput: "", aiOutput: "", rvcPort: 18888,
+    aiBlockMs: 1000, aiTone: 0,
     preamp: 0,        // dB
     eq: zeros(),      // dB на полосу
     hp: 80,           // Hz, фильтр низов
@@ -84,6 +84,8 @@ module.exports = class MicEQ {
         try { d = BdApi.Data ? BdApi.Data.load(NAME, "settings") : BdApi.loadData(NAME, "settings"); } catch (e) { }
         this.S = Object.assign({}, DEFAULTS, d || {});
         this.S.bits = 16; this.S.down = 1; this.S.drive = 0;
+        delete this.S.aiInput; delete this.S.aiOutput; delete this.S.rvcPort;
+        if(this.S.mode==="ai")this.S.mode="clean";
         this.S.eq = Array.isArray(this.S.eq) && this.S.eq.length === 10 ? this.S.eq.map(Number) : zeros();
     }
     save() {
@@ -103,6 +105,7 @@ module.exports = class MicEQ {
 
         this.stopTest();
         this.stopBridge();
+        this.disposeLocalModel();
         this.chains.forEach(c => { c.forceDry = true; this.apply(c); });
         if (this.raf) cancelAnimationFrame(this.raf);
         this.raf = null;
@@ -151,7 +154,9 @@ module.exports = class MicEQ {
         comp.knee.value = 6; comp.attack.value = 0.003; comp.release.value = 0.15;
 
         // bitcrusher + гейт
-        const crush = ctx.createScriptProcessor(1024, 1, 1);
+        const localAI = this.S.mode === "ai";
+        if(localAI&&!this.aiReady)throw new Error("Сначала импортируйте и проверьте RVC-модель");
+        const crush = localAI ? this.makeLocalAudioProcessor(ctx) : ctx.createScriptProcessor(1024, 1, 1);
         crush.channelCount = 1; crush.channelCountMode = "explicit";
         // Dual delay heads with Hann crossfade, continuous ring buffer.
         // Changes pitch without changing the average duration of the stream.
@@ -163,7 +168,7 @@ module.exports = class MicEQ {
             const i = Math.floor(p), t = p - i;
             return ring[i] * (1-t) + ring[(i+1)%size]*t;
         };
-        crush.onaudioprocess = e => {
+        if(!localAI) crush.onaudioprocess = e => {
             const S = self.S, inp = e.inputBuffer.getChannelData(0), out = e.outputBuffer.getChannelData(0);
             const target = S.mode === "voice" && S.enabled ? Math.pow(2, clamp(Number(S.pitch)||0,-12,12)/12) : 1;
             for(let i=0;i<inp.length;i++){
@@ -200,7 +205,7 @@ module.exports = class MicEQ {
         safety.connect(an);
         safety.connect(mon); mon.connect(ctx.destination);
 
-        const chain = { src, pre, hp, lp, eq, comp, shaper, outGain, limiter, safety, wet, dry, mon, an, crush, mix, lastDrive: null, lastCeil: null, forceDry: false };
+        const chain = { localAI, src, pre, hp, lp, eq, comp, shaper, outGain, limiter, safety, wet, dry, mon, an, crush, mix, lastDrive: null, lastCeil: null, forceDry: false };
         this.chains.add(chain);
         this.apply(chain);
 
@@ -220,6 +225,7 @@ module.exports = class MicEQ {
         if (!this.chains.has(chain)) return;
         this.chains.delete(chain);
         try {
+            chain.crush.closeLocal?.();
             chain.crush.onaudioprocess = null;
             [chain.src, chain.pre, chain.hp, chain.lp, ...chain.eq, chain.comp, chain.crush, chain.shaper, chain.outGain, chain.limiter, chain.safety, chain.wet, chain.dry, chain.mix, chain.mon, chain.an]
                 .forEach(n => { try { n.disconnect(); } catch (e) { } });
@@ -243,7 +249,7 @@ module.exports = class MicEQ {
         chain.comp.ratio.setTargetAtTime(Math.max(1, S.compRatio), t, tc);
         chain.outGain.gain.setTargetAtTime(dbToGain(S.out), t, tc);
         chain.wet.gain.setTargetAtTime(on ? 1 : 0, t, tc);
-        chain.dry.gain.setTargetAtTime(on ? 0 : 1, t, tc);
+        chain.dry.gain.setTargetAtTime(on || chain.localAI ? 0 : 1, t, tc);
         chain.mon.gain.setTargetAtTime(this.monitor ? S.monVol : 0, t, tc);
         chain.limiter.threshold.setTargetAtTime(S.ceiling - 3, t, tc);
         if (chain.lastCeil !== S.ceiling) {
@@ -265,11 +271,12 @@ module.exports = class MicEQ {
 
     /* ---------- тест / мониторинг ---------- */
     async startTest() {
+        if(this.S.mode==="ai"&&!this.aiReady){this.toast("Сначала импортируйте модель RVC","error");return;}
         try {
             this.monitor = true;
             if (this.bridge) { this.updateAll(); this.syncUI(); return; }
-            const raw = await this.origGUM.call(navigator.mediaDevices,{audio:{echoCancellation:!!this.S.ec,noiseSuppression:this.S.ns==="browser",autoGainControl:false}});
-            this.testStream = this.wrap(raw);
+            const raw = await this.origGUM.call(navigator.mediaDevices,{audio:{echoCancellation:!!this.S.ec,noiseSuppression:this.S.ns==="browser",autoGainControl:false,...(this.S.bridgeIn?{deviceId:{exact:this.S.bridgeIn}}:{})}});
+            try{if(this.stopped)throw new Error("Плагин остановлен");this.testStream=this.wrap(raw);}catch(e){raw.getTracks().forEach(t=>t.stop());throw e;}
             this.updateAll();
             this.toast("Тест: слышишь себя. Надень наушники, иначе будет эхо!", "warning");
         } catch (e) {
@@ -294,8 +301,8 @@ module.exports = class MicEQ {
         let raw, wrapped, el;
         try {
             const a = { noiseSuppression: S.ns === "browser", echoCancellation: !!S.ec, autoGainControl: false, channelCount: 1 };
-            const input = S.mode === "ai" ? S.aiInput : S.bridgeIn;
-            if (S.mode === "ai" && !input) throw new Error("Выберите отдельное устройство с обработанным сигналом RVC.");
+            const input = S.bridgeIn;
+            if (S.mode === "ai" && !this.aiReady) throw new Error("Сначала импортируйте локальную модель RVC.");
             if (input) a.deviceId = { exact: input };
             raw = await this.origGUM.call(navigator.mediaDevices, { audio: a });
             wrapped = this.wrap(raw);
@@ -326,7 +333,8 @@ module.exports = class MicEQ {
 
     /* ---------- пресеты ---------- */
     applyPreset(p) {
-        const keep = { enabled: this.S.enabled, bridgeIn:this.S.bridgeIn, bridgeOut:this.S.bridgeOut, aiInput:this.S.aiInput, rvcPort:this.S.rvcPort, ns:this.S.ns, ec:this.S.ec, ceiling:this.S.ceiling };
+        if(this.S.mode==="ai" || p.mode==="ai"){this.stopBridge();this.stopTest();}
+        const keep = { enabled: this.S.enabled, bridgeIn:this.S.bridgeIn, bridgeOut:this.S.bridgeOut, aiBlockMs:this.S.aiBlockMs, aiTone:this.S.aiTone, ns:this.S.ns, ec:this.S.ec, ceiling:this.S.ceiling };
         this.S = Object.assign({}, DEFAULTS, p, keep);
         this.S.eq = (p.eq || zeros()).slice();
         this.updateAll();
@@ -341,12 +349,14 @@ module.exports = class MicEQ {
 
     syncUI() {
         const S = this.S;
+        if(this.ui.mode)this.ui.mode.value=S.mode;
         SLIDERS.forEach(d => {
             const r = this.ui.rows[d.key];
             if (!r) return;
             r.input.value = S[d.key];
             r.val.textContent = this.fmt(d, S[d.key]);
         });
+        for(const key of ["pitch","warmth","presence"]){const r=this.ui.rows[key];if(r){r.input.value=S[key];r.val.textContent=String(S[key]);}}
         this.ui.eq.forEach((e, i) => { e.input.value = S.eq[i]; e.val.textContent = S.eq[i].toFixed(1); });
         if (this.ui.power) {
             this.ui.power.textContent = S.enabled ? "● Обработка ВКЛ" : "○ Обработка ВЫКЛ (оригинал)";
@@ -358,193 +368,142 @@ module.exports = class MicEQ {
     }
 
 
-    // Only the local, user-started RVC service is contacted.
 
-    downloadRvcSetup() {
-        // Explicit user action only; the user runs the downloaded installer.
-        const script = "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\ntitle MicEQ - Local RVC setup\r\nset \"BASE=%LOCALAPPDATA%\\MicEQ\\VCClient-1.5.3.18a\"\r\nset \"PIN=adba727707ec22b8cc32898a7dbcc7d8c5b33620\"\r\necho MicEQ local voice engine - VCClient 1.5.3.18a\r\necho Official w-okada archive; about 3.2 GB to download.\r\necho No administrator rights required. Allow about 12 GB free space.\r\necho The first start may download additional model files.\r\necho.\r\nchoice /C 12 /N /M \"Choose 1=NVIDIA CUDA, 2=AMD/Intel/CPU: \"\r\nif errorlevel 2 goto directml\r\nset \"EDITION=CUDA\"\r\nset \"FILE=MMVCServerSIO_win_onnxgpu-cuda_v.1.5.3.18a.zip\"\r\nset \"EXPECTED=d3b3458a3e7f9944336f446477d10a0987ca12fc97b2e6f5ab0aa75e50577ceb\"\r\ngoto configured\r\n:directml\r\nset \"EDITION=DirectML\"\r\nset \"FILE=MMVCServerSIO_win_onnxdirectML-cuda_v.1.5.3.18a.zip\"\r\nset \"EXPECTED=03ad516c98cca72b22c9e73b9a58a5325cd461da9b1061871113faa93a79c12c\"\r\n:configured\r\nset \"ROOT=%BASE%\\%EDITION%\"\r\nset \"ARCHIVE=%BASE%\\%FILE%\"\r\nset \"URL=https://huggingface.co/wok000/vcclient000/resolve/%PIN%/%FILE%\"\r\nif not exist \"%BASE%\" mkdir \"%BASE%\"\r\nif not exist \"%BASE%\" goto fail\r\nset \"LAUNCHER=\"\r\nif exist \"%ROOT%\\install.complete\" for /r \"%ROOT%\" %%F in (start_http.bat) do if exist \"%%~fF\" set \"LAUNCHER=%%~fF\"\r\nif defined LAUNCHER goto launch\r\nif exist \"%ROOT%\" (\r\n  echo Existing incomplete install: \"%ROOT%\"\r\n  echo Rename it manually before retrying. No existing files were removed.\r\n  goto fail\r\n)\r\nif exist \"%ARCHIVE%\" (\r\n  echo Checking existing archive...\r\n  call :verify\r\n  if not errorlevel 1 goto extract\r\n  echo Existing archive has an incorrect checksum. Rename or delete it and retry.\r\n  goto fail\r\n)\r\necho Downloading official archive...\r\ncurl.exe --fail --location --retry 3 --connect-timeout 30 --proto \"=https\" --proto-redir \"=https\" --output \"%ARCHIVE%.part\" \"%URL%\"\r\nif errorlevel 1 goto fail\r\nmove /y \"%ARCHIVE%.part\" \"%ARCHIVE%\" >nul\r\nif errorlevel 1 goto fail\r\ncall :verify\r\nif errorlevel 1 goto fail\r\n:extract\r\necho Extracting archive into \"%ROOT%\" ...\r\nmkdir \"%ROOT%\"\r\nif errorlevel 1 goto fail\r\ntar.exe -xf \"%ARCHIVE%\" -C \"%ROOT%\"\r\nif errorlevel 1 goto fail\r\nset \"LAUNCHER=\"\r\nfor /r \"%ROOT%\" %%F in (start_http.bat) do if exist \"%%~fF\" set \"LAUNCHER=%%~fF\"\r\nif not defined LAUNCHER goto fail\r\n> \"%ROOT%\\install.complete\" echo Verified archive SHA256: %EXPECTED%\r\necho Installation complete.\r\n:launch\r\necho Launcher: \"%LAUNCHER%\"\r\nchoice /C YN /N /M \"Start local VCClient now? [Y/N]: \"\r\nif errorlevel 2 goto done\r\nfor %%F in (\"%LAUNCHER%\") do start \"MicEQ VCClient\" /D \"%%~dpF\" cmd.exe /k call \"%%~nxF\"\r\necho Keep the VCClient window open. Do not allow public network access.\r\necho After startup, use MicEQ - AI Voice Models - Connect / Refresh.\r\necho Local health check: http://127.0.0.1:18888/info\r\n:done\r\necho To launch again, run this installer and select the same edition.\r\npause\r\nexit /b 0\r\n:verify\r\npowershell.exe -NoProfile -Command \"$ErrorActionPreference='Stop'; $hash=(Get-FileHash -LiteralPath $env:ARCHIVE -Algorithm SHA256).Hash; if($hash -ne $env:EXPECTED){Write-Host ('SHA256 mismatch: '+$hash); exit 1}; Write-Host 'SHA256 OK'; exit 0\"\r\nexit /b %errorlevel%\r\n:fail\r\necho Setup did not finish. Check the message above, disk space and network.\r\necho No security settings were changed. No unverified archive was launched.\r\npause\r\nexit /b 1\r\n";
-        const url = URL.createObjectURL(new Blob([script], {type:"application/octet-stream"}));
-        const link = document.createElement("a");
-        link.href=url; link.download="MicEQ-Setup.cmd";
-        document.body.append(link); link.click(); link.remove();
-        setTimeout(()=>URL.revokeObjectURL(url),30000);
+    // The build embeds a worker, ONNX Runtime WASM and the safe JS checkpoint
+    // converter. Neither microphone samples nor model files leave the renderer.
+    localStatus(text) {
+        this.aiStatus = text;
+        if (this.ui.aiStatus) this.ui.aiStatus.textContent = text;
     }
 
-    async diagnoseRvc(port) {
-        port=Number(port);
-        if(!Number.isInteger(port)||port<1||port>65535)throw new Error("Некорректный порт");
-        const url="http://127.0.0.1:"+port+"/info";
+    async loadLocalModel(model, encoder, sampleRate) {
+        if (this.aiLoading) throw new Error("Загрузка уже выполняется");
+        if (!model || !/\.(pth|onnx)$/i.test(model.name) || !model.size) throw new Error("Выберите .pth или .onnx модели RVC v2 (F0)");
+        if (!encoder || !/\.onnx$/i.test(encoder.name) || !encoder.size) throw new Error("Выберите ContentVec ONNX 768");
+        if (model.size > 300*1024*1024 || encoder.size > 650*1024*1024) throw new Error("Файл слишком большой");
+        if (typeof MIC_EQ_LOCAL_WORKER !== "string") throw new Error("Это исходная сборка без RVC. Нужен собранный MicEQ.plugin.js из Local RVC build.");
+        this.stopBridge(); this.stopTest(); this.disposeLocalModel();
+        this.aiLoading = true;
+        const token = (this.aiGeneration || 0) + 1;
+        this.aiGeneration = token;
         try {
-            const info=await this.rvcInfo(port);
-            return "Локальный VCClient доступен · слотов: "+info.modelSlots.length;
-        } catch(e) {
-            if(typeof BdApi.Net?.fetch==="function") {
-                try {
-                    const response=await BdApi.Net.fetch(url,{method:"GET",redirect:"error",timeout:5000,credentials:"omit"});
-                    if(!response.ok) return "Локальный HTTP-сервер ответил "+response.status+"; проверьте версию VCClient.";
-                    const data=await response.json();
-                    if(Array.isArray(data.modelSlots))return "VCClient отвечает через BdApi.Net. Обычный fetch Discord блокируется; проверьте разрешённые origins и настройки HTTP.";
-                    return "Сервер отвечает, но список слотов отсутствует. Нужен VCClient 1.x.";
-                } catch(nativeError) {
-                    return "Нет подтверждённого соединения: "+nativeError.message+". Запустите установщик, оставьте VCClient открытым и проверьте порт.";
-                }
-            }
-            return "Нет подтверждённого соединения: "+e.message+". Запустите VCClient и проверьте порт.";
-        }
-    }
-
-    async rvcRequest(port, path, fields, timeout = 30000) {
-        port = Number(port);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Некорректный порт RVC");
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeout);
-        try {
-            let body;
-            if (fields) {
-                body = new FormData();
-                for (const [k,v] of Object.entries(fields)) body.append(k,v instanceof Blob ? v : String(v));
-            }
-            const result = await fetch("http://127.0.0.1:" + port + path, {method: fields ? "POST" : "GET", body, signal:controller.signal, redirect:"error", credentials:"omit"});
-            if (!result.ok) throw new Error("RVC HTTP " + result.status);
-            const data = await result.json();
-            if (data && String(data.status).toUpperCase() === "ERROR") throw new Error(data.msg || "Ошибка сервера RVC");
-            return data;
-        } finally { clearTimeout(timer); }
-    }
-
-    async rvcInfo(port) {
-        const info = await this.rvcRequest(port, "/info");
-        if (!info || !Array.isArray(info.modelSlots)) throw new Error("Сервер не вернул список слотов. Нужен совместимый w-okada VCClient 1.x.");
-        return info;
-    }
-
-    async rvcImport(port, model, index, report) {
-        if (!model || !/\.(pth|onnx)$/i.test(model.name) || model.size <= 0) throw new Error("Выберите непустую модель .pth или .onnx");
-        if (index && (!/\.index$/i.test(index.name) || index.size <= 0)) throw new Error("Выберите корректный файл .index");
-        const files = [model, ...(index ? [index] : [])];
-        const total = files.reduce((n,f)=>n+f.size,0);
-        if (total > 1024*1024*1024) throw new Error("Лимит импорта: 1 ГБ");
-        const info = await this.rvcInfo(port);
-        const empty = info.modelSlots.findIndex((slot,i)=> (!slot || (!slot.voiceChangerType && !slot.modelFile && !slot.name)) && (!slot || slot.slotIndex === undefined || slot.slotIndex === -1 || slot.slotIndex === i));
-        if (empty < 0) throw new Error("Нет свободного слота. Освободите слот в VCClient.");
-        let uploaded = 0;
-        const id = Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,10);
-        const descriptors = [];
-        for (const [i,file] of files.entries()) {
-            const suffix = file.name.split(".").pop().toLowerCase();
-            const stem = file.name.slice(0,-suffix.length-1).replace(/[^a-zA-Z0-9_-]/g,"_").slice(0,70) || "voice";
-            const filename = id+"-"+i+"-"+stem+"."+suffix;
-            const size = 4*1024*1024;
-            const count = Math.ceil(file.size/size);
-            for (let j=0;j<count;j++) {
-                if(this.stopped) throw new Error("Плагин остановлен");
-                const chunk = file.slice(j*size, Math.min(file.size,(j+1)*size));
-                const r = await this.rvcRequest(port,"/upload_file",{file:chunk,filename:filename+"_"+j},60000);
-                if (!r || String(r.status).toUpperCase()!=="OK") throw new Error("Сервер не подтвердил загрузку части");
-                uploaded += chunk.size;
-                report("Загрузка: "+Math.floor(uploaded/total*100)+"%");
-            }
-            const concat = await this.rvcRequest(port,"/concat_uploaded_file",{filename,filenameChunkNum:count},120000);
-            if (!concat || String(concat.status).toUpperCase()!=="OK") throw new Error("Не удалось собрать файл");
-            descriptors.push({name:filename,kind:i===0?"rvcModel":"rvcIndex",dir:""});
-        }
-        const current = await this.rvcInfo(port), target=current.modelSlots[empty];
-        if (target && (target.voiceChangerType || target.modelFile || target.name)) throw new Error("Слот занят другим процессом. Импорт остановлен.");
-        if(this.stopped) throw new Error("Плагин остановлен");
-        report("Установка модели…");
-        await this.rvcRequest(port,"/load_model",{slot:empty,isHalf:"false",params:JSON.stringify({voiceChangerType:"RVC",slot:empty,isSampleMode:false,sampleId:"",files:descriptors,params:{}})},180000);
-        const result = await this.rvcInfo(port), installed=result.modelSlots[empty];
-        if (!installed || installed.voiceChangerType!=="RVC" || !String(installed.modelFile||"").endsWith(descriptors[0].name)) throw new Error("Сервер не подтвердил установку модели");
-        return empty;
-    }
-
-    rvcPanel(h, aiSel) {
-        const panel = h("div",{class:"studio-card"});
-        const status = h("p",{role:"status"},"Подключите локальный RVC-движок");
-        const port = h("input",{type:"number",min:1,max:65535,value:this.S.rvcPort||18888,onChange:e=>{this.S.rvcPort=Number(e.target.value);this.save();}});
-        const model=h("input",{type:"file",accept:".pth,.onnx"});
-        const index=h("input",{type:"file",accept:".index"});
-        const slots=h("select",{});
-        const trust=h("input",{type:"checkbox",checked:false});
-        const tune=h("input",{type:"number",min:-24,max:24,step:1,value:0});
-        const ratio=h("input",{type:"number",min:0,max:1,step:0.05,value:0.3});
-        let busy=false;
-        const show = v=>{status.textContent=v;};
-        const refresh = async (preferred) => {
-            const data=await this.rvcInfo(port.value);
-            slots.replaceChildren();
-            data.modelSlots.forEach((v,i)=>{
-                if(v && v.voiceChangerType==="RVC" && v.modelFile) slots.append(h("option",{value:String(i)},String(i)+" · "+(v.name||v.modelFile)));
+            const url = URL.createObjectURL(new Blob([MIC_EQ_LOCAL_WORKER],{type:"text/javascript"}));
+            try { this.aiWorker = new Worker(url); } finally { URL.revokeObjectURL(url); }
+            const worker = this.aiWorker;
+            const promise = new Promise((resolve,reject)=>{
+                this.aiLoadReject = reject;
+                this.aiLoadTimer=setTimeout(()=>reject(new Error("Инициализация превысила 5 минут")),300000);
+                worker.onmessage = e => {
+                    if(token!==this.aiGeneration)return;
+                    const m=e.data;
+                    if(m.kind==="status")this.localStatus(m.message);
+                    else if(m.kind==="ready"){this.aiReady=true;this.localStatus("Модель готова · "+m.sampleRate+" Гц · тест "+Math.round(m.ms)+" мс");resolve(m);}
+                    else if(m.kind==="error"){if(!this.aiReady)reject(new Error(m.message));else{this.localStatus("RVC: "+m.message);this.stopBridge();this.stopTest();this.disposeLocalModel();}}
+                    else if(m.kind==="audio"){const cb=this.aiPending;if(cb && m.id===cb.id){this.aiPending=null;clearTimeout(cb.timer);cb.resolve(m);}}
+                };
+                worker.onerror=e=>{const message=e.message||"Worker/WASM заблокирован клиентом";if(!this.aiReady)reject(new Error(message));else{this.localStatus(message);this.stopBridge();this.stopTest();this.disposeLocalModel();}};
+                worker.postMessage({kind:"load",model,encoder,sampleRate});
             });
-            if (preferred!==undefined) slots.value=String(preferred);
-            else if(data.modelSlotIndex!==undefined) slots.value=String(data.modelSlotIndex);
-            if(!slots.value && slots.options.length) slots.selectedIndex=0;
-            show("RVC подключён · моделей: "+slots.options.length);
-            return data;
+            await promise;
+            if(this.stopped || token!==this.aiGeneration)throw new Error("Загрузка отменена");
+            this.aiName=model.name;
+        }catch(e){this.disposeLocalModel();throw e;}
+        finally {clearTimeout(this.aiLoadTimer);this.aiLoadReject=null;this.aiLoading=false;}
+    }
+
+    disposeLocalModel() {
+        this.aiGeneration=(this.aiGeneration||0)+1;
+        if(this.aiLoadReject){this.aiLoadReject(new Error("Загрузка отменена"));this.aiLoadReject=null;}
+        clearTimeout(this.aiLoadTimer);
+        if(this.aiPending){clearTimeout(this.aiPending.timer);this.aiPending.reject(new Error("RVC остановлен"));this.aiPending=null;}
+        if(this.aiWorker){this.aiWorker.terminate();this.aiWorker=null;}
+        this.aiReady=false;
+    }
+
+    localInfer(pcm, sampleRate) {
+        if(!this.aiReady||!this.aiWorker)return Promise.reject(new Error("Модель не загружена"));
+        if(this.aiPending)return Promise.reject(new Error("Предыдущий блок ещё обрабатывается"));
+        return new Promise((resolve,reject)=>{
+            const id=(this.aiSequence||0)+1;this.aiSequence=id;
+            const timer=setTimeout(()=>{if(this.aiPending?.id===id){this.aiPending=null;reject(new Error("RVC не ответил за 15 секунд"));}},15000);
+            this.aiPending={id,timer,resolve,reject};
+            try{this.aiWorker.postMessage({kind:"infer",id,pcm,sampleRate,tone:clamp(Number(this.S.aiTone)||0,-24,24)},[pcm.buffer]);}
+            catch(e){clearTimeout(timer);this.aiPending=null;reject(e);}
+        });
+    }
+
+    makeLocalAudioProcessor(ctx) {
+        // Bounded live queue, no raw microphone fallback in AI mode.
+        const proc=ctx.createScriptProcessor(1024,1,1);
+        const block=Math.round(ctx.sampleRate*clamp(Number(this.S.aiBlockMs)||1000,500,2000)/1000);
+        const overlap=Math.round(ctx.sampleRate*0.02);
+        let input=new Float32Array(block), pos=0, busy=false, closed=false;
+        let output=[], off=0, drops=0, previous=null;
+        const owner=this;
+        const sample=(a,i)=>{const j=Math.min(a.length-1,Math.floor(i)),k=Math.min(a.length-1,j+1);return a[j]+(a[k]-a[j])*(i-j);};
+        const submit=()=>{
+            const pcm=input;input=new Float32Array(block);pos=0;
+            if(busy){drops++;return;}
+            busy=true;
+            owner.localInfer(pcm,ctx.sampleRate).then(m=>{
+                if(closed)return;
+                const src=m.pcm instanceof Float32Array?m.pcm:new Float32Array(m.pcm);
+                if(!src.length || !Number.isFinite(m.sampleRate))throw new Error("Пустой результат RVC");
+                const n=block, a=new Float32Array(n);
+                for(let i=0;i<n;i++)a[i]=clamp(sample(src,i*(src.length-1)/Math.max(1,n-1)),-1,1)||0;
+                // Fade the block edges. Silence on underrun is preferable to
+                // broadcasting the unconverted microphone.
+                for(let i=0;i<overlap;i++){const w=0.5-0.5*Math.cos(Math.PI*i/overlap);a[i]*=w;a[n-1-i]*=w;}
+                if(output.length>=2){output=[];off=0;drops++;}
+                output.push(a);
+                owner.localStatus("RVC: "+Math.round(m.ms)+" мс / блок "+Math.round(block/ctx.sampleRate*1000)+" мс · пропущено "+drops+(m.ms>block/ctx.sampleRate*1000?" · CPU не успевает":""));
+            }).catch(e=>{if(!closed){owner.localStatus("RVC: "+e.message);owner.stopBridge();owner.stopTest();owner.disposeLocalModel();}}).finally(()=>{busy=false;});
         };
-        const activate = async () => {
-            if(slots.value==="") throw new Error("Выберите модель");
-            const slot=Number(slots.value);
-            const data=await this.rvcInfo(port.value);
-            if(data.modelSlots[slot]?.voiceChangerType!=="RVC") throw new Error("Слот RVC недоступен");
-            await this.rvcRequest(port.value,"/update_settings",{key:"modelSlotIndex",val:slot},180000);
-            const state=await this.rvcInfo(port.value);
-            if(Number(state.modelSlotIndex)!==slot) throw new Error("Модель не выбрана сервером");
-            show("Модель выбрана: "+slots.options[slots.selectedIndex].textContent);
+        proc.onaudioprocess=e=>{
+            const x=e.inputBuffer.getChannelData(0), y=e.outputBuffer.getChannelData(0);
+            for(let i=0;i<x.length;i++){
+                input[pos++]=x[i];if(pos===block)submit();
+                if(output.length){y[i]=output[0][off++];if(off===output[0].length){output.shift();off=0;}}
+                else y[i]=0;
+            }
         };
-        const run=async task=>{
-            if(busy||this.rvcBusy)return;
-            busy=true;this.rvcBusy=true;
-            const controls=[...panel.querySelectorAll("button,input,select")];
-            controls.forEach(el=>el.disabled=true);
-            try{await task();}catch(e){show("Ошибка: "+e.message+" · проверьте запуск VCClient и разрешённые origins.");}
-            finally{busy=false;this.rvcBusy=false;controls.forEach(el=>el.disabled=false);}
-        };
-        const button=(label,task)=>h("button",{class:"btn",onClick:()=>run(task)},label);
-        panel.append(
-            h("h3",{},"AI Voice Models · RVC"),
-            h("p",{},"Импорт прямо из MicEQ. Для вычислений нужен запущенный локально w-okada VCClient 1.x (HTTP, 127.0.0.1)."),
-            h("div",{class:"studio-card"},
-                h("h3",{},"Локальный движок · Windows"),
-                h("p",{},"Установщик скачивает официальную сборку 1.5.3.18a (около 3,2 ГБ), сверяет SHA-256 и запускает VCClient после подтверждения. Выберите NVIDIA или AMD/Intel/CPU. Для первого запуска нужен интернет; преобразование голоса локальное."),
-                button("Скачать установщик RVC",async()=>{this.downloadRvcSetup();show("Запустите скачанный MicEQ-Setup.cmd вручную.");}),
-                button("Диагностика локального сервера",async()=>show(await this.diagnoseRvc(port.value))),
-                h("p",{},"Запуск установки осуществляется вручную, без скрытого запуска программ. Оставьте приложение VCClient открытым."),
-                h("a",{href:"https://huggingface.co/wok000/vcclient000/tree/main",target:"_blank",rel:"noopener noreferrer"},"Официальные архивы VCClient")
-            ),
-            h("div",{class:"srow"},h("span",{},"Порт локального сервера"),port,h("span",{})),
-            button("Подключиться / обновить",()=>refresh()),
-            h("div",{class:"srow"},h("span",{},"Модель .pth / .onnx"),model,h("span",{})),
-            h("div",{class:"srow"},h("span",{},"Индекс .index (необязательно)"),index,h("span",{})),
-            h("p",{},"Файлы .pth могут выполнять код при загрузке Python. Используйте только проверенные файлы и разрешённые голосовые модели."),
-            h("label",{},trust," Я доверяю источнику выбранных файлов"),
-            h("div",{style:"margin:10px 0"},button("Импортировать в свободный слот",async()=>{
-                if(!trust.checked) throw new Error("Подтвердите доверие к файлам");
-                const slot=await this.rvcImport(port.value,model.files[0],index.files[0],show);
-                await refresh(slot);
-                show("Импорт завершён. Нажмите «Активировать».");
-                trust.checked=false;
-            })),
-            h("div",{class:"srow"},h("span",{},"Установленная модель"),slots,h("span",{})),
-            button("Активировать",activate),
-            h("div",{class:"srow"},h("span",{},"Тон RVC (полутона)"),tune,h("span",{})),
-            h("div",{class:"srow"},h("span",{},"Index ratio"),ratio,h("span",{})),
-            button("Применить параметры",async()=>{
-                const t=Number(tune.value),r=Number(ratio.value);
-                if(!Number.isInteger(t)||t< -24||t>24||!Number.isFinite(r)||r<0||r>1)throw new Error("Недопустимые параметры");
-                const info=await this.rvcInfo(port.value);
-                if(slots.value===""||Number(info.modelSlotIndex)!==Number(slots.value))throw new Error("Сначала активируйте выбранную модель");
-                await this.rvcRequest(port.value,"/update_settings",{key:"tran",val:t});
-                await this.rvcRequest(port.value,"/update_settings",{key:"indexRatio",val:r});
-                const next=await this.rvcInfo(port.value);
-                if(Number(next.tran)!==t||Math.abs(Number(next.indexRatio)-r)>0.001||!Number.isFinite(Number(next.indexRatio)))throw new Error("Сервер не подтвердил параметры");
-                show("Параметры применены.");
-            }),
-            status,
-            h("p",{},"В VCClient включите преобразование и направьте выход на отдельный виртуальный кабель A. В MicEQ выберите CABLE-A Output как AI-вход, а CABLE Input как выход моста. Не используйте один кабель на обеих сторонах."),
-            h("div",{class:"srow"},h("span",{},"Вход обработанного AI-сигнала"),aiSel,h("span",{}))
+        proc.closeLocal=()=>{closed=true;proc.onaudioprocess=null;output=[];};
+        return proc;
+    }
+
+    localPanel(h) {
+        const status=h("p",{role:"status"},this.aiStatus||"Модель не загружена");
+        this.ui.aiStatus=status;
+        const model=h("input",{type:"file",accept:".pth,.onnx"});
+        const encoder=h("input",{type:"file",accept:".onnx"});
+        const sr=h("select",{},[32000,40000,48000].map(v=>h("option",{value:String(v)},String(v)+" Hz")));
+        sr.value="40000";
+        const trust=h("input",{type:"checkbox",checked:false});
+        const tone=h("input",{type:"range",min:-24,max:24,step:1,value:this.S.aiTone,onInput:e=>{this.S.aiTone=+e.target.value;this.save();toneValue.textContent=e.target.value+" st";}});
+        const toneValue=h("span",{class:"v"},this.S.aiTone+" st");
+        const block=h("select",{onChange:e=>{this.stopBridge();this.stopTest();this.S.aiBlockMs=+e.target.value;this.save();}},[500,1000,1500,2000].map(v=>h("option",{value:String(v)},v+" ms")));
+        block.value=String(this.S.aiBlockMs);
+        const load=h("button",{class:"btn",onClick:async()=>{
+            if(!trust.checked){this.localStatus("Подтвердите доверие к модели");return;}
+            load.disabled=true;
+            try{await this.loadLocalModel(model.files[0],encoder.files[0],+sr.value);}
+            catch(e){this.localStatus("Ошибка: "+e.message);}
+            finally{load.disabled=false;}
+        }},"Импортировать и проверить модель");
+        return h("div",{class:"studio-card"},
+            h("h3",{},"AI Voice Models · локальный RVC v2"),
+            h("p",{},typeof MIC_EQ_LOCAL_WORKER==="string"?"Движок встроен в сборку. Модели и звук остаются в Discord.":"Исходный JS: обычный DSP доступен, для AI нужна собранная версия Local RVC build."),
+            h("p",{},"Экспериментальный режим CPU/WASM. Поддерживаются RVC v2 F0 .pth и совместимые ONNX; .index пока не используется."),
+            h("div",{class:"srow"},h("span",{},"Голосовая модель"),model,h("span",{})),
+            h("div",{class:"srow"},h("span",{},"ContentVec 768"),encoder,h("span",{})),
+            h("a",{href:"https://huggingface.co/ozada/onnx_rvc/blob/main/vec-768-layer-12.onnx",target:"_blank",rel:"noopener noreferrer"},"Скачать ContentVec (378 МБ)"),
+            h("div",{class:"srow"},h("span",{},"Частота ONNX (для .pth автоматически)"),sr,h("span",{})),
+            h("label",{},trust," Использую доверенную модель, на которую имею разрешение"),
+            h("div",{style:"margin:10px 0"},load,h("button",{class:"btn alt",onClick:()=>{this.stopBridge();this.stopTest();this.disposeLocalModel();this.localStatus("Модель выгружена");}},"Выгрузить")),
+            h("div",{class:"srow"},h("span",{},"Тон AI"),tone,toneValue),
+            h("div",{class:"srow"},h("span",{},"Размер блока (задержка)"),block,h("span",{})),
+            status,h("p",{},"После успешного теста выберите «AI / локальный RVC» и запустите обычный мост. Нужен только один VB-CABLE. Модели выбираются заново после перезапуска.")
         );
-        return panel;
     }
 
     getSettingsPanel() {
@@ -603,9 +562,8 @@ module.exports = class MicEQ {
         this.ui.nsSel = nsSel;
         const ecBox = h("input", { type: "checkbox", checked: !!this.S.ec, onChange: e => { this.S.ec = e.target.checked; this.save(); } });
 
-        const aiSel = mkSel(v => { this.stopBridge(); this.S.aiInput=v; this.save(); });
-        const inSel = mkSel(v => { this.S.bridgeIn = v; this.save(); });
-        const outSel = mkSel(v => { this.S.bridgeOut = v; this.save(); });
+        const inSel = mkSel(v => { this.stopBridge();this.stopTest();this.S.bridgeIn = v; this.save(); });
+        const outSel = mkSel(v => { this.stopBridge();this.S.bridgeOut = v; this.save(); });
         const fill = (sel, list, cur, key, auto) => {
             sel.innerHTML = "";
             sel.append(h("option", { value: "" }, key === "bridgeIn" ? "— микрофон по умолчанию —" : "— выбери устройство —"));
@@ -616,7 +574,6 @@ module.exports = class MicEQ {
         const refresh = async () => {
             try {
                 const devs = await navigator.mediaDevices.enumerateDevices();
-                fill(aiSel,devs.filter(d=>d.kind==="audioinput"),this.S.aiInput,"aiInput");
                 fill(inSel, devs.filter(d => d.kind === "audioinput" && !/cable/i.test(d.label)), this.S.bridgeIn, "bridgeIn");
                 fill(outSel, devs.filter(d => d.kind === "audiooutput"), this.S.bridgeOut, "bridgeOut", /cable input/i);
             } catch (e) { }
@@ -640,12 +597,13 @@ module.exports = class MicEQ {
         const voiceSlider = (key,label,min,max) => {
             const val=h("span",{class:"v"},String(this.S[key]));
             const input=h("input",{type:"range",min,max,step:0.5,value:this.S[key],onInput:e=>{this.S[key]=+e.target.value;val.textContent=e.target.value;this.updateAll();}});
+            this.ui.rows[key]={input,val};
             return h("div",{class:"srow"},h("span",{},label),input,val);
         };
         const mode = mkSel(v=>{ this.stopBridge(); this.stopTest(); this.S.mode=v; this.updateAll(); });
-        [["clean","Чистый голос"],["voice","Изменение голоса"],["ai","AI / внешний RVC"]].forEach(([v,l])=>mode.append(h("option",{value:v},l)));
-        mode.value=this.S.mode;
-        const aiBlock = this.rvcPanel(h, aiSel);
+        [["clean","Чистый голос"],["voice","Изменение голоса"],["ai","AI / локальный RVC"]].forEach(([v,l])=>mode.append(h("option",{value:v},l)));
+        mode.value=this.S.mode; this.ui.mode=mode;
+        const aiBlock = this.localPanel(h);
         const eqToggle=h("input",{type:"checkbox",checked:this.S.eqEnabled,onChange:e=>{this.S.eqEnabled=e.target.checked;this.updateAll();}});
         const root = h("div", { class: "meq" },
             h("style", {}, css + `.meq{background:linear-gradient(145deg,#171724,#101019);padding:18px;border-radius:20px;color:#eae7ff}.meq h3{color:#eae7ff;font-size:17px}.meq .studio-card,.meq details{background:#242335;border:1px solid #38334b;border-radius:14px;padding:14px;margin:12px 0}.meq .btn{border-radius:10px;background:#6751cb;transition:transform .18s,filter .18s}.meq .btn:hover{transform:translateY(-2px)}.meq input[type=range]{accent-color:#a78bfa}.meq summary{cursor:pointer;font-weight:600}.meq a{color:#bbaaff}.meq .srow{grid-template-columns:minmax(110px,1fr) minmax(90px,1fr) 64px}.meq select{min-width:0!important;width:100%}.meq .hero{font-size:25px;font-weight:700;letter-spacing:-.7px;margin-bottom:12px}.meq p{font-size:13px;line-height:1.55}.meq .btn:focus-visible{outline:2px solid #fff}@media(prefers-reduced-motion:reduce){.meq *{transition:none!important}}`),
