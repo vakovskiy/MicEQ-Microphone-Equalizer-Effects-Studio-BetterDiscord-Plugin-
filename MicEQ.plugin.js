@@ -2,8 +2,8 @@
  * @name MicEQ
  * @author vakovskiy
  * @authorId 0
- * @description Эквалайзер и студия обработки микрофона прямо в Discord: 10-полосный EQ, график, пресеты, шакал (bitcrusher), дисторшн, компрессор, гейт, лимитер.
- * @version 1.0.0
+ * @description Voice Studio: чистый голос, высота тона, тембр, локальные AI-модели через внешний RVC-движок и виртуальный кабель.
+ * @version 2.0.0
  */
 
 const NAME = "MicEQ";
@@ -13,6 +13,8 @@ const zeros = () => Array(10).fill(0);
 
 const DEFAULTS = {
     enabled: true,
+    pitch: 0, warmth: 0, presence: 0, eqEnabled: false, mode: "clean",
+    aiInput: "", aiOutput: "",
     preamp: 0,        // dB
     eq: zeros(),      // dB на полосу
     hp: 80,           // Hz, фильтр низов
@@ -32,22 +34,7 @@ const DEFAULTS = {
     bridgeOut: ""     // виртуальный кабель (CABLE Input)
 };
 
-const PRESETS = [
-    ["🎚 Без эффектов", {}],
-    ["✨ Чистый голос", { hp: 90, eq: [-3, -2, 0, 0, 0, 1, 2, 2, 1, 0], compThresh: -22, compRatio: 3 }],
-    ["🔥 Тёплый (больше низов)", { hp: 40, lp: 13000, eq: [6, 6, 4, 2, 0, -1, -2, -3, -3, -4], compThresh: -22, compRatio: 3 }],
-    ["💎 Яркий (больше верхов)", { hp: 120, eq: [-6, -4, -2, 0, 1, 3, 4, 4, 3, 2], compThresh: -20, compRatio: 3 }],
-    ["🎙 Подкаст / радио-голос", { hp: 70, preamp: 3, eq: [3, 4, 2, 0, -1, 2, 3, 2, 1, 0], compThresh: -24, compRatio: 4, gate: -60 }],
-    ["📻 Радио (узкая полоса)", { hp: 300, lp: 3400, preamp: 2, eq: [-12, -10, -6, 0, 4, 5, 4, 0, -6, -12], compThresh: -26, compRatio: 6, drive: 0.4 }],
-    ["📞 Телефон", { hp: 400, lp: 3000, preamp: 2, bits: 10, down: 3, drive: 0.6, eq: [-20, -20, -10, 0, 3, 4, 2, -4, -12, -20] }],
-    ["📢 Мегафон", { hp: 500, lp: 4500, preamp: 8, drive: 3, out: 0, compThresh: -35, compRatio: 10, eq: [-20, -18, -12, -4, 3, 6, 4, 2, -6, -12] }],
-    ["🌊 Подводный", { hp: 60, lp: 900, preamp: 4, eq: [8, 8, 6, 2, -4, -10, -16, -20, -24, -24] }],
-    ["👾 8-бит робот", { hp: 150, lp: 8000, bits: 4, down: 12, preamp: 3, drive: 1 }],
-    ["💀 Шакал", { hp: 150, lp: 6000, preamp: 8, bits: 6, down: 4, drive: 2, out: 0, compThresh: -30, compRatio: 6 }],
-    ["☠ УЛЬТРА-ШАКАЛ", { hp: 200, lp: 5000, preamp: 14, bits: 3, down: 8, drive: 8, out: 0, compThresh: -40, compRatio: 12, eq: [-12, -10, -4, 2, 4, 5, 4, 2, 0, -6] }],
-    ["📈 Максимальная громкость", { hp: 100, preamp: 12, drive: 1.5, out: 2, compThresh: -40, compRatio: 12, gate: -55 }],
-    ["🔊 Бас-шакал", { hp: 30, lp: 7000, preamp: 10, bits: 5, down: 3, drive: 4, out: 0, eq: [10, 10, 6, 2, -2, 0, 2, 0, -4, -8], compThresh: -38, compRatio: 12 }]
-];
+const PRESETS = [["Чистый голос", {mode:"clean"}], ["Глубокий", {mode:"voice", pitch:-4,warmth:4}], ["Светлый", {mode:"voice",pitch:4,presence:3}], ["Студийный", {mode:"voice",pitch:0,warmth:2,presence:2,compThresh:-20,compRatio:2}]];
 
 const SLIDERS = [
     { key: "preamp", label: "Предусилитель", min: -20, max: 30, step: 0.5, unit: " dB" },
@@ -56,9 +43,6 @@ const SLIDERS = [
     { key: "gate", label: "Шумоподавитель (гейт)", min: -90, max: -20, step: 1, unit: " dB", off: v => v <= -90 },
     { key: "compThresh", label: "Компрессор: порог", min: -60, max: 0, step: 1, unit: " dB", off: v => v >= 0 },
     { key: "compRatio", label: "Компрессор: степень", min: 1, max: 20, step: 0.5, unit: ":1", off: v => v <= 1 },
-    { key: "bits", label: "Шакал: разрядность", min: 1, max: 16, step: 1, unit: " бит", off: v => v >= 16 },
-    { key: "down", label: "Шакал: децимация частоты", min: 1, max: 32, step: 1, unit: "×", off: v => v <= 1 },
-    { key: "drive", label: "Дисторшн (драйв)", min: 0, max: 20, step: 0.1, unit: "", off: v => v <= 0 },
     { key: "out", label: "Выходная громкость", min: -20, max: 20, step: 0.5, unit: " dB" },
     { key: "ceiling", label: "🛡 Потолок громкости (защита слуха)", min: -30, max: -3, step: 1, unit: " dBFS" },
     { key: "monVol", label: "Громкость самопрослушивания (тест)", min: 0, max: 1, step: 0.05, unit: "" }
@@ -99,6 +83,7 @@ module.exports = class MicEQ {
         let d;
         try { d = BdApi.Data ? BdApi.Data.load(NAME, "settings") : BdApi.loadData(NAME, "settings"); } catch (e) { }
         this.S = Object.assign({}, DEFAULTS, d || {});
+        this.S.bits = 16; this.S.down = 1; this.S.drive = 0;
         this.S.eq = Array.isArray(this.S.eq) && this.S.eq.length === 10 ? this.S.eq.map(Number) : zeros();
     }
     save() {
@@ -109,16 +94,13 @@ module.exports = class MicEQ {
     start() {
         this.stopped = false;
         this.load();
-        const md = navigator.mediaDevices;
-        this.origGUM = md.getUserMedia;
-        const self = this;
-        md.getUserMedia = function (c) { return self.hook(this, c); };
-        this.toast("MicEQ включён. Чтобы обработка применилась, перезайди в голосовой канал или переключи микрофон.");
+        this.origGUM = navigator.mediaDevices.getUserMedia;
+        this.toast("MicEQ Voice Studio: запусти мост в настройках.");
     }
 
     stop() {
         this.stopped = true;
-        if (this.origGUM) navigator.mediaDevices.getUserMedia = this.origGUM;
+
         this.stopTest();
         this.stopBridge();
         this.chains.forEach(c => { c.forceDry = true; this.apply(c); });
@@ -169,28 +151,31 @@ module.exports = class MicEQ {
         comp.knee.value = 6; comp.attack.value = 0.003; comp.release.value = 0.15;
 
         // bitcrusher + гейт
-        const crush = ctx.createScriptProcessor(2048, 1, 1);
+        const crush = ctx.createScriptProcessor(1024, 1, 1);
         crush.channelCount = 1; crush.channelCountMode = "explicit";
-        let hold = 0, cnt = 0, env = 0, gg = 1;
+        // Dual delay heads with Hann crossfade, continuous ring buffer.
+        // Changes pitch without changing the average duration of the stream.
+        const ring = new Float32Array(16384);
+        const size = ring.length, span = Math.round(ctx.sampleRate * 0.045);
+        let write = 0, phase = 0, ratio = 1, env = 0, gg = 1;
+        const read = delay => {
+            const p = (write - delay + size) % size;
+            const i = Math.floor(p), t = p - i;
+            return ring[i] * (1-t) + ring[(i+1)%size]*t;
+        };
         crush.onaudioprocess = e => {
-            const S = self.S;
-            const inp = e.inputBuffer.getChannelData(0);
-            const out = e.outputBuffer.getChannelData(0);
-            const bits = S.bits, step = Math.pow(2, bits - 1);
-            const n = Math.max(1, Math.round(S.down));
-            const gateOn = S.gate > -90, thr = dbToGain(S.gate);
-            for (let i = 0; i < inp.length; i++) {
-                let x = inp[i];
-                if (gateOn) {
-                    env = Math.max(Math.abs(x), env * 0.9995);
-                    gg += ((env > thr ? 1 : 0) - gg) * 0.01;
-                } else gg = 1;
-                if (cnt++ % n === 0) {
-                    let y = clamp(x, -1, 1);
-                    if (bits < 16) y = Math.round(y * step) / step;
-                    hold = y;
-                }
-                out[i] = hold * gg;
+            const S = self.S, inp = e.inputBuffer.getChannelData(0), out = e.outputBuffer.getChannelData(0);
+            const target = S.mode === "voice" && S.enabled ? Math.pow(2, clamp(Number(S.pitch)||0,-12,12)/12) : 1;
+            for(let i=0;i<inp.length;i++){
+                const x = inp[i]; ring[write]=x; ratio += (target-ratio)*0.002;
+                phase = (phase + (1-ratio)/span + 1) % 1;
+                const p2=(phase+0.5)%1, w=0.5-0.5*Math.cos(2*Math.PI*phase);
+                const shifted=read(64+phase*span)*w+read(64+p2*span)*(1-w);
+                const blend=clamp(Math.abs(ratio-1)*100,0,1);
+                env=Math.max(Math.abs(x),env*0.9995);
+                gg += ((S.gate<=-90 || env>dbToGain(S.gate)?1:0)-gg)*0.01;
+                out[i]=(x*(1-blend)+shifted*blend)*gg;
+                write=(write+1)%size;
             }
         };
 
@@ -253,7 +238,7 @@ module.exports = class MicEQ {
         chain.pre.gain.setTargetAtTime(dbToGain(S.preamp), t, tc);
         chain.hp.frequency.setTargetAtTime(S.hp, t, tc);
         chain.lp.frequency.setTargetAtTime(S.lp, t, tc);
-        chain.eq.forEach((b, i) => b.gain.setTargetAtTime(S.eq[i], t, tc));
+        chain.eq.forEach((b, i) => b.gain.setTargetAtTime((S.eqEnabled ? S.eq[i] : 0) + (S.mode === "voice" ? (i>=2 && i<=4 ? Number(S.warmth)||0 : i>=6 && i<=8 ? Number(S.presence)||0 : 0) : 0), t, tc));
         chain.comp.threshold.setTargetAtTime(S.compRatio <= 1 ? 0 : S.compThresh, t, tc);
         chain.comp.ratio.setTargetAtTime(Math.max(1, S.compRatio), t, tc);
         chain.outGain.gain.setTargetAtTime(dbToGain(S.out), t, tc);
@@ -282,7 +267,9 @@ module.exports = class MicEQ {
     async startTest() {
         try {
             this.monitor = true;
-            this.testStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (this.bridge) { this.updateAll(); this.syncUI(); return; }
+            const raw = await this.origGUM.call(navigator.mediaDevices,{audio:{echoCancellation:!!this.S.ec,noiseSuppression:this.S.ns==="browser",autoGainControl:false}});
+            this.testStream = this.wrap(raw);
             this.updateAll();
             this.toast("Тест: слышишь себя. Надень наушники, иначе будет эхо!", "warning");
         } catch (e) {
@@ -300,26 +287,33 @@ module.exports = class MicEQ {
 
     /* ---------- мост в виртуальный кабель ---------- */
     async startBridge() {
-        if (this.bridge) return;
+        if (this.bridge || this.startingBridge) return;
         const S = this.S;
         if (!S.bridgeOut) { this.toast("Выбери виртуальный кабель (CABLE Input) в списке «Вывод».", "error"); return; }
+        this.startingBridge = true;
+        let raw, wrapped, el;
         try {
             const a = { noiseSuppression: S.ns === "browser", echoCancellation: !!S.ec, autoGainControl: false, channelCount: 1 };
-            if (S.bridgeIn) a.deviceId = { exact: S.bridgeIn };
-            const raw = await this.origGUM.call(navigator.mediaDevices, { audio: a });
-            const wrapped = this.wrap(raw);
-            const el = new Audio();
+            const input = S.mode === "ai" ? S.aiInput : S.bridgeIn;
+            if (S.mode === "ai" && !input) throw new Error("Выберите отдельное устройство с обработанным сигналом RVC.");
+            if (input) a.deviceId = { exact: input };
+            raw = await this.origGUM.call(navigator.mediaDevices, { audio: a });
+            wrapped = this.wrap(raw);
+            el = new Audio();
             el.srcObject = wrapped;
             if (typeof el.setSinkId !== "function") throw new Error("setSinkId не поддерживается этим клиентом");
             await el.setSinkId(S.bridgeOut);
             await el.play();
+            if(this.stopped) throw new Error("Плагин остановлен");
             this.bridge = { wrapped, el };
             this.toast("Мост запущен. В Discord выбери вход «CABLE Output».", "success");
         } catch (e) {
             console.error("[MicEQ] мост", e);
             this.toast("Мост не запустился: " + e.message, "error");
+            if(el){el.pause();el.srcObject=null;}
+            (wrapped || raw)?.getTracks().forEach(t=>t.stop());
             this.bridge = null;
-        }
+        } finally { this.startingBridge=false; }
         this.syncUI();
     }
     stopBridge() {
@@ -332,7 +326,7 @@ module.exports = class MicEQ {
 
     /* ---------- пресеты ---------- */
     applyPreset(p) {
-        const keep = { enabled: this.S.enabled };
+        const keep = { enabled: this.S.enabled, bridgeIn:this.S.bridgeIn, bridgeOut:this.S.bridgeOut, aiInput:this.S.aiInput, ns:this.S.ns, ec:this.S.ec, ceiling:this.S.ceiling };
         this.S = Object.assign({}, DEFAULTS, p, keep);
         this.S.eq = (p.eq || zeros()).slice();
         this.updateAll();
@@ -360,7 +354,7 @@ module.exports = class MicEQ {
         }
         if (this.ui.bridgeBtn) this.ui.bridgeBtn.textContent = this.bridge ? "⏹ Остановить мост" : "▶ Запустить мост";
         if (this.ui.nsSel) this.ui.nsSel.value = S.ns;
-        if (this.ui.test) this.ui.test.textContent = this.testStream ? "⏹ Остановить тест" : "🎧 Тест (слышать себя)";
+        if (this.ui.test) this.ui.test.textContent = this.monitor ? "⏹ Остановить тест" : "🎧 Тест (слышать себя)";
     }
 
     getSettingsPanel() {
@@ -383,7 +377,7 @@ module.exports = class MicEQ {
         `;
 
         const power = h("button", { class: "btn", onClick: () => { this.S.enabled = !this.S.enabled; this.updateAll(); this.syncUI(); } });
-        const test = h("button", { class: "btn alt", onClick: () => (this.testStream ? this.stopTest() : this.startTest()) });
+        const test = h("button", { class: "btn alt", onClick: () => (this.monitor ? this.stopTest() : this.startTest()) });
         this.ui.power = power; this.ui.test = test;
 
         const canvas = h("canvas", { width: 900, height: 300 });
@@ -419,6 +413,7 @@ module.exports = class MicEQ {
         this.ui.nsSel = nsSel;
         const ecBox = h("input", { type: "checkbox", checked: !!this.S.ec, onChange: e => { this.S.ec = e.target.checked; this.save(); } });
 
+        const aiSel = mkSel(v => { this.stopBridge(); this.S.aiInput=v; this.save(); });
         const inSel = mkSel(v => { this.S.bridgeIn = v; this.save(); });
         const outSel = mkSel(v => { this.S.bridgeOut = v; this.save(); });
         const fill = (sel, list, cur, key, auto) => {
@@ -431,6 +426,7 @@ module.exports = class MicEQ {
         const refresh = async () => {
             try {
                 const devs = await navigator.mediaDevices.enumerateDevices();
+                fill(aiSel,devs.filter(d=>d.kind==="audioinput"),this.S.aiInput,"aiInput");
                 fill(inSel, devs.filter(d => d.kind === "audioinput" && !/cable/i.test(d.label)), this.S.bridgeIn, "bridgeIn");
                 fill(outSel, devs.filter(d => d.kind === "audiooutput"), this.S.bridgeOut, "bridgeOut", /cable input/i);
             } catch (e) { }
@@ -451,17 +447,28 @@ module.exports = class MicEQ {
             h("div", { style: "display:flex;gap:8px;margin-top:6px;" }, bridgeBtn,
                 h("button", { class: "btn alt", onClick: refresh }, "↻ Обновить список")));
 
+        const voiceSlider = (key,label,min,max) => {
+            const val=h("span",{class:"v"},String(this.S[key]));
+            const input=h("input",{type:"range",min,max,step:0.5,value:this.S[key],onInput:e=>{this.S[key]=+e.target.value;val.textContent=e.target.value;this.updateAll();}});
+            return h("div",{class:"srow"},h("span",{},label),input,val);
+        };
+        const mode = mkSel(v=>{ this.stopBridge(); this.stopTest(); this.S.mode=v; this.updateAll(); });
+        [["clean","Чистый голос"],["voice","Изменение голоса"],["ai","AI / внешний RVC"]].forEach(([v,l])=>mode.append(h("option",{value:v},l)));
+        mode.value=this.S.mode;
+        const aiBlock=h("div",{class:"studio-card"},h("h3",{},"AI Voice Models"),h("p",{},"Загрузи свою модель .pth и .index в локальном приложении w-okada Voice Changer. Установи его выход на отдельный виртуальный кабель A, выбери CABLE-A Output ниже, а выход MicEQ — CABLE Input. Не используй один кабель одновременно на вход и выход."),
+            h("a",{href:"https://github.com/w-okada/voice-changer",target:"_blank",rel:"noopener noreferrer"},"Скачать RVC-движок"),
+            h("div",{class:"srow"},h("span",{},"Вход обработанного AI-сигнала"),aiSel,h("span",{})));
+        const eqToggle=h("input",{type:"checkbox",checked:this.S.eqEnabled,onChange:e=>{this.S.eqEnabled=e.target.checked;this.updateAll();}});
         const root = h("div", { class: "meq" },
-            h("style", {}, css),
+            h("style", {}, css + `.meq{background:linear-gradient(145deg,#171724,#101019);padding:18px;border-radius:20px;color:#eae7ff}.meq h3{color:#eae7ff;font-size:17px}.meq .studio-card,.meq details{background:#242335;border:1px solid #38334b;border-radius:14px;padding:14px;margin:12px 0}.meq .btn{border-radius:10px;background:#6751cb;transition:transform .18s,filter .18s}.meq .btn:hover{transform:translateY(-2px)}.meq input[type=range]{accent-color:#a78bfa}.meq summary{cursor:pointer;font-weight:600}.meq a{color:#bbaaff}.meq .srow{grid-template-columns:minmax(110px,1fr) minmax(90px,1fr) 64px}.meq select{min-width:0!important;width:100%}.meq .hero{font-size:25px;font-weight:700;letter-spacing:-.7px;margin-bottom:12px}.meq p{font-size:13px;line-height:1.55}.meq .btn:focus-visible{outline:2px solid #fff}@media(prefers-reduced-motion:reduce){.meq *{transition:none!important}}`),
+            h("div",{class:"hero"},"MicEQ / Voice Studio"),
             h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;" },
                 power, test,
                 h("button", { class: "btn alt", onClick: () => this.applyPreset({}) }, "↺ Сброс")),
-            h("div", { class: "warn" }, "⚠ Потолок громкости по умолчанию −12 dBFS и работает как жёсткий предел, но всё равно проверяй звук тихо и в наушниках. Экстремальные пресеты очень резкие, поднимай потолок осторожно."),
+            h("div",{class:"studio-card"},h("h3",{},"Режим обработки"),mode,voiceSlider("pitch","Высота тона (полутона)",-12,12),voiceSlider("warmth","Теплота тембра",-8,8),voiceSlider("presence","Яркость тембра",-8,8)),
+            aiBlock,
             h("h3", {}, "Пресеты"), presets,
-            h("h3", {}, "График (перетаскивай точки мышкой)"), canvas,
-            h("div", { style: "font-size:11px;color:var(--text-muted);margin-top:4px;" },
-                "Белая линия — АЧХ твоей настройки (±24 dB), цветной фон — живой спектр микрофона. Если спектра нет — зайди в голосовой канал или нажми «Тест»."),
-            h("h3", {}, "10-полосный эквалайзер (dB)"), eqRow,
+            h("details",{},h("summary",{},"Дополнительно / эквалайзер"),h("label",{},eqToggle," Включить EQ"),canvas,eqRow),
             h("h3", {}, "Обработка"), rows,
             h("h3", {}, "Шумоподавление"), nsBlock,
             h("h3", {}, "🔌 Мост в Discord (виртуальный кабель)"), bridgeBlock
@@ -469,7 +476,7 @@ module.exports = class MicEQ {
 
         this.syncUI();
         if (this.raf) cancelAnimationFrame(this.raf);
-        this.draw();
+        this.raf = requestAnimationFrame(() => this.draw());
         return root;
     }
 
