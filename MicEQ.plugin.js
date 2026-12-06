@@ -3,7 +3,7 @@
  * @author vakovskiy
  * @authorId 0
  * @description Voice Studio: чистый голос, высота тона, тембр, локальные AI-модели через внешний RVC-движок и виртуальный кабель.
- * @version 2.1.0
+ * @version 2.2.0
  */
 
 const NAME = "MicEQ";
@@ -359,6 +359,40 @@ module.exports = class MicEQ {
 
 
     // Only the local, user-started RVC service is contacted.
+
+    downloadRvcSetup() {
+        // Explicit user action only; the user runs the downloaded installer.
+        const script = "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\ntitle MicEQ - Local RVC setup\r\nset \"BASE=%LOCALAPPDATA%\\MicEQ\\VCClient-1.5.3.18a\"\r\nset \"PIN=adba727707ec22b8cc32898a7dbcc7d8c5b33620\"\r\necho MicEQ local voice engine - VCClient 1.5.3.18a\r\necho Official w-okada archive; about 3.2 GB to download.\r\necho No administrator rights required. Allow about 12 GB free space.\r\necho The first start may download additional model files.\r\necho.\r\nchoice /C 12 /N /M \"Choose 1=NVIDIA CUDA, 2=AMD/Intel/CPU: \"\r\nif errorlevel 2 goto directml\r\nset \"EDITION=CUDA\"\r\nset \"FILE=MMVCServerSIO_win_onnxgpu-cuda_v.1.5.3.18a.zip\"\r\nset \"EXPECTED=d3b3458a3e7f9944336f446477d10a0987ca12fc97b2e6f5ab0aa75e50577ceb\"\r\ngoto configured\r\n:directml\r\nset \"EDITION=DirectML\"\r\nset \"FILE=MMVCServerSIO_win_onnxdirectML-cuda_v.1.5.3.18a.zip\"\r\nset \"EXPECTED=03ad516c98cca72b22c9e73b9a58a5325cd461da9b1061871113faa93a79c12c\"\r\n:configured\r\nset \"ROOT=%BASE%\\%EDITION%\"\r\nset \"ARCHIVE=%BASE%\\%FILE%\"\r\nset \"URL=https://huggingface.co/wok000/vcclient000/resolve/%PIN%/%FILE%\"\r\nif not exist \"%BASE%\" mkdir \"%BASE%\"\r\nif not exist \"%BASE%\" goto fail\r\nset \"LAUNCHER=\"\r\nif exist \"%ROOT%\\install.complete\" for /r \"%ROOT%\" %%F in (start_http.bat) do if exist \"%%~fF\" set \"LAUNCHER=%%~fF\"\r\nif defined LAUNCHER goto launch\r\nif exist \"%ROOT%\" (\r\n  echo Existing incomplete install: \"%ROOT%\"\r\n  echo Rename it manually before retrying. No existing files were removed.\r\n  goto fail\r\n)\r\nif exist \"%ARCHIVE%\" (\r\n  echo Checking existing archive...\r\n  call :verify\r\n  if not errorlevel 1 goto extract\r\n  echo Existing archive has an incorrect checksum. Rename or delete it and retry.\r\n  goto fail\r\n)\r\necho Downloading official archive...\r\ncurl.exe --fail --location --retry 3 --connect-timeout 30 --proto \"=https\" --proto-redir \"=https\" --output \"%ARCHIVE%.part\" \"%URL%\"\r\nif errorlevel 1 goto fail\r\nmove /y \"%ARCHIVE%.part\" \"%ARCHIVE%\" >nul\r\nif errorlevel 1 goto fail\r\ncall :verify\r\nif errorlevel 1 goto fail\r\n:extract\r\necho Extracting archive into \"%ROOT%\" ...\r\nmkdir \"%ROOT%\"\r\nif errorlevel 1 goto fail\r\ntar.exe -xf \"%ARCHIVE%\" -C \"%ROOT%\"\r\nif errorlevel 1 goto fail\r\nset \"LAUNCHER=\"\r\nfor /r \"%ROOT%\" %%F in (start_http.bat) do if exist \"%%~fF\" set \"LAUNCHER=%%~fF\"\r\nif not defined LAUNCHER goto fail\r\n> \"%ROOT%\\install.complete\" echo Verified archive SHA256: %EXPECTED%\r\necho Installation complete.\r\n:launch\r\necho Launcher: \"%LAUNCHER%\"\r\nchoice /C YN /N /M \"Start local VCClient now? [Y/N]: \"\r\nif errorlevel 2 goto done\r\nfor %%F in (\"%LAUNCHER%\") do start \"MicEQ VCClient\" /D \"%%~dpF\" cmd.exe /k call \"%%~nxF\"\r\necho Keep the VCClient window open. Do not allow public network access.\r\necho After startup, use MicEQ - AI Voice Models - Connect / Refresh.\r\necho Local health check: http://127.0.0.1:18888/info\r\n:done\r\necho To launch again, run this installer and select the same edition.\r\npause\r\nexit /b 0\r\n:verify\r\npowershell.exe -NoProfile -Command \"$ErrorActionPreference='Stop'; $hash=(Get-FileHash -LiteralPath $env:ARCHIVE -Algorithm SHA256).Hash; if($hash -ne $env:EXPECTED){Write-Host ('SHA256 mismatch: '+$hash); exit 1}; Write-Host 'SHA256 OK'; exit 0\"\r\nexit /b %errorlevel%\r\n:fail\r\necho Setup did not finish. Check the message above, disk space and network.\r\necho No security settings were changed. No unverified archive was launched.\r\npause\r\nexit /b 1\r\n";
+        const url = URL.createObjectURL(new Blob([script], {type:"application/octet-stream"}));
+        const link = document.createElement("a");
+        link.href=url; link.download="MicEQ-Setup.cmd";
+        document.body.append(link); link.click(); link.remove();
+        setTimeout(()=>URL.revokeObjectURL(url),30000);
+    }
+
+    async diagnoseRvc(port) {
+        port=Number(port);
+        if(!Number.isInteger(port)||port<1||port>65535)throw new Error("Некорректный порт");
+        const url="http://127.0.0.1:"+port+"/info";
+        try {
+            const info=await this.rvcInfo(port);
+            return "Локальный VCClient доступен · слотов: "+info.modelSlots.length;
+        } catch(e) {
+            if(typeof BdApi.Net?.fetch==="function") {
+                try {
+                    const response=await BdApi.Net.fetch(url,{method:"GET",redirect:"error",timeout:5000,credentials:"omit"});
+                    if(!response.ok) return "Локальный HTTP-сервер ответил "+response.status+"; проверьте версию VCClient.";
+                    const data=await response.json();
+                    if(Array.isArray(data.modelSlots))return "VCClient отвечает через BdApi.Net. Обычный fetch Discord блокируется; проверьте разрешённые origins и настройки HTTP.";
+                    return "Сервер отвечает, но список слотов отсутствует. Нужен VCClient 1.x.";
+                } catch(nativeError) {
+                    return "Нет подтверждённого соединения: "+nativeError.message+". Запустите установщик, оставьте VCClient открытым и проверьте порт.";
+                }
+            }
+            return "Нет подтверждённого соединения: "+e.message+". Запустите VCClient и проверьте порт.";
+        }
+    }
+
     async rvcRequest(port, path, fields, timeout = 30000) {
         port = Number(port);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Некорректный порт RVC");
@@ -470,7 +504,14 @@ module.exports = class MicEQ {
         panel.append(
             h("h3",{},"AI Voice Models · RVC"),
             h("p",{},"Импорт прямо из MicEQ. Для вычислений нужен запущенный локально w-okada VCClient 1.x (HTTP, 127.0.0.1)."),
-            h("a",{href:"https://github.com/w-okada/voice-changer",target:"_blank",rel:"noopener noreferrer"},"Скачать движок"),
+            h("div",{class:"studio-card"},
+                h("h3",{},"Локальный движок · Windows"),
+                h("p",{},"Установщик скачивает официальную сборку 1.5.3.18a (около 3,2 ГБ), сверяет SHA-256 и запускает VCClient после подтверждения. Выберите NVIDIA или AMD/Intel/CPU. Для первого запуска нужен интернет; преобразование голоса локальное."),
+                button("Скачать установщик RVC",async()=>{this.downloadRvcSetup();show("Запустите скачанный MicEQ-Setup.cmd вручную.");}),
+                button("Диагностика локального сервера",async()=>show(await this.diagnoseRvc(port.value))),
+                h("p",{},"Запуск установки осуществляется вручную, без скрытого запуска программ. Оставьте приложение VCClient открытым."),
+                h("a",{href:"https://huggingface.co/wok000/vcclient000/tree/main",target:"_blank",rel:"noopener noreferrer"},"Официальные архивы VCClient")
+            ),
             h("div",{class:"srow"},h("span",{},"Порт локального сервера"),port,h("span",{})),
             button("Подключиться / обновить",()=>refresh()),
             h("div",{class:"srow"},h("span",{},"Модель .pth / .onnx"),model,h("span",{})),
